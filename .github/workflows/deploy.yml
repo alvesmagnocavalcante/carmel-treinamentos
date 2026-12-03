@@ -1,4 +1,4 @@
-name: Publicar Carmel Treinamentos
+name: Deploy Carmel Treinamentos
 
 on:
   push:
@@ -8,31 +8,63 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
+    timeout-minutes: 30
     steps:
-      - name: Baixar o código
+      - name: Baixar código
         uses: actions/checkout@v4
 
-      - name: Validar a imagem Docker
-        run: docker build -t carmel-treinamentos-check .
+      - name: Validar construção da imagem
+        run: docker build -t deploy-check .
 
       - name: Configurar SSH
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
+          set -eu
           test -n "$DEPLOY_SSH_KEY"
           test -n "$DEPLOY_KNOWN_HOSTS"
           install -m 700 -d ~/.ssh
+          umask 077
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
 
-      - name: Atualizar aplicação no Lightsail
+      - name: Atualizar somente o serviço da aplicação
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
         run: |
-          ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            admin@3.139.238.73 \
-            'cd /opt/stacks/carmel-treinamentos && docker compose build app && docker compose up -d --no-deps --wait app'
+          set -eu
+          test -n "$DEPLOY_HOST"
+          test -n "$DEPLOY_USER"
+          ssh -T -i ~/.ssh/deploy_key -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+            "$DEPLOY_USER@$DEPLOY_HOST" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/stacks/carmel-treinamentos
+          # Não permita builds de código local desatualizado ou de outro repositório.
+          docker compose config --format json | python3 -c '
+          import json, sys
+          build = json.load(sys.stdin)["services"]["app"].get("build", {})
+          context = build.get("context", "") if isinstance(build, dict) else build
+          allowed = ("https://github.com/alvesmagnocavalcante/carmel-treinamentos.git#main", "https://github.com/alvesmagnocavalcante/carmel-treinamentos#main")
+          if context not in allowed:
+              sys.exit("Build remoto esperado não confirmado; deploy interrompido antes de modificar o container.")
+          '
+          # Evita builds simultâneos dos dois projetos no Lightsail.
+          (
+            flock -w 600 9
+            docker compose build --pull app
+            docker compose up -d --no-deps --wait --wait-timeout 180 app
+            docker compose ps app
+          ) 9>"$HOME/.carmel-deploy.lock"
+          REMOTE
